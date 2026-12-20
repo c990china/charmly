@@ -201,3 +201,32 @@ test('aborts a stalled fetch within the timeout', async (t) => {
 
   assert.equal(await promise, null);
 });
+
+test('times out a response body that stalls mid-stream', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  let cancelled = false;
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array([137, 80, 78, 71]));
+    },
+    pull() {
+      // Never resolves: the remote server keeps the body open forever
+      return new Promise(() => {});
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+
+  mockFetch(t, new Response(stream, {
+    status: 200,
+    headers: { 'content-type': 'image/png' },
+  }));
+
+  const promise = fetchImageAsDataUri('https://slow.example.com/a.png');
+  t.mock.timers.tick(5000);
+
+  assert.equal(await promise, null);
+  assert.equal(cancelled, true);
+});

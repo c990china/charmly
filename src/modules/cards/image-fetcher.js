@@ -36,8 +36,48 @@ async function cancelReader(reader) {
   }
 }
 
-// Read the response body, aborting as soon as the byte limit is exceeded
-async function readBodyWithLimit(res) {
+// Read one chunk, but never wait longer than the signal allows.
+// On abort the reader is cancelled and the read settles immediately, so a
+// remote server that keeps the body open can no longer pin the request.
+function readWithAbort(reader, signal) {
+  if (!signal) return reader.read();
+  if (signal.aborted) {
+    reader.cancel().catch(() => {});
+    return Promise.resolve({ done: true, aborted: true });
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      reader.cancel().catch(() => {});
+      resolve({ done: true, aborted: true });
+    };
+
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    reader.read().then(
+      (result) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(result);
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve({ done: true, failed: true });
+      },
+    );
+  });
+}
+
+// Read the response body, aborting as soon as the byte limit is exceeded or
+// the request signal aborts
+async function readBodyWithLimit(res, signal) {
   if (!res.body) return null;
 
   const reader = res.body.getReader();
@@ -46,8 +86,15 @@ async function readBodyWithLimit(res) {
 
   try {
     while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
+      const chunk = await readWithAbort(reader, signal);
+      if (chunk.aborted) return null;
+      if (chunk.failed) {
+        await cancelReader(reader);
+        return null;
+      }
+      if (chunk.done) break;
+
+      const value = chunk.value;
       if (!value || value.byteLength === 0) continue;
 
       total += value.byteLength;
@@ -66,9 +113,9 @@ async function readBodyWithLimit(res) {
 
   const bytes = new Uint8Array(total);
   let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
+  for (const value of chunks) {
+    bytes.set(value, offset);
+    offset += value.byteLength;
   }
   return bytes;
 }
@@ -90,25 +137,20 @@ export async function fetchImageAsDataUri(imageUrl) {
     return null;
   }
 
-  // Fetch with a finite timeout
+  // The budget covers both the request and the body read; it is only cleared
+  // once the whole operation is finished, so a stalled body cannot outlive it.
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
-  let res;
   try {
-    res = await fetch(imageUrl, {
+    const res = await fetch(imageUrl, {
       headers: {
         'User-Agent': 'Charmly/1.0 (+https://github.com/amrelmahdy001/Charmly)',
         Accept: 'image/*',
       },
       signal: controller.signal,
     });
-  } catch {
-    clearTimeout(timeoutId);
-    return null;
-  }
 
-  try {
     if (!res.ok) return null;
 
     // Validate content-type
@@ -121,7 +163,7 @@ export async function fetchImageAsDataUri(imageUrl) {
     if (declaredLength !== null && declaredLength > MAX_IMAGE_BYTES) return null;
 
     // Read body incrementally, enforcing the limit while consuming
-    const bytes = await readBodyWithLimit(res);
+    const bytes = await readBodyWithLimit(res, controller.signal);
     if (!bytes || bytes.byteLength === 0) return null;
 
     // Convert to base64 (chunked)
@@ -140,6 +182,8 @@ export async function fetchImageAsDataUri(imageUrl) {
     }
 
     return `data:${mime};base64,${base64}`;
+  } catch {
+    return null;
   } finally {
     clearTimeout(timeoutId);
   }
