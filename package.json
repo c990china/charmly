@@ -3,6 +3,7 @@
   "version": "1.2.0",
   "scripts": {
     "build": "node scripts/build-icons.js",
+    "test": "node --test test/*.test.js",
     "dev": "wrangler dev --live-reload",
     "preview": "npm run build && wrangler versions upload --preview-alias staging"
   },
